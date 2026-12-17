@@ -28,6 +28,20 @@ async def validation_exception_handler(_request: Request, exc: RequestValidation
     )
 
 
+@app.get("/")
+def root() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "service": "alcovia-tool-layer",
+        "endpoints": {
+            "tools": "GET /tools",
+            "call_tool": "POST /tools/{tool_name}",
+            "reset": "POST /reset",
+            "docs": "GET /docs",
+        },
+    }
+
+
 @app.get("/tools")
 def get_tools() -> dict[str, Any]:
     return {"tools": TOOL_SPECS}
