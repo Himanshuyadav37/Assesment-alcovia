@@ -103,8 +103,16 @@ class DataStore:
         with self.actions_log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
+    @staticmethod
+    def _parse_id_suffix(value: Any, prefix: str) -> int:
+        if isinstance(value, str) and value.startswith(prefix):
+            suffix = value[len(prefix):]
+            if suffix.isdigit():
+                return int(suffix)
+        return 0
+
     def _recover_from_log(self) -> None:
-        """Recover counters and rescheduled times from actions_log.jsonl on startup."""
+        """Recover counters, monthly reschedule counts, and session times from actions_log.jsonl."""
         if not self.actions_log_path.exists():
             return
         for raw_line in self.actions_log_path.read_text(encoding="utf-8").splitlines():
@@ -114,16 +122,28 @@ class DataStore:
                 entry = json.loads(raw_line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(entry, dict):
+                continue
+
             action = entry.get("action")
             if action == "reschedule_session":
                 sid = entry.get("session_id")
-                if sid in self.sessions and entry.get("new_start"):
+                if sid in self.sessions and isinstance(entry.get("new_start"), str):
                     self.sessions[sid]["start"] = entry["new_start"]
                 st_id = entry.get("student_id")
-                if st_id:
-                    key = (st_id, self.now.strftime("%Y-%m"))
+                if isinstance(st_id, str) and st_id:
+                    month = self.now.strftime("%Y-%m")
+                    ts = entry.get("timestamp")
+                    if isinstance(ts, str):
+                        try:
+                            month = parse_iso_datetime(ts).astimezone(self.now.tzinfo).strftime("%Y-%m")
+                        except ValueError:
+                            pass
+                    key = (st_id, month)
                     self.reschedule_counts[key] = self.reschedule_counts.get(key, 0) + 1
             elif action == "escalate_to_coach":
-                self._task_counter += 1
+                num = self._parse_id_suffix(entry.get("task_id"), "T-")
+                self._task_counter = max(self._task_counter, num)
             elif action == "log_feedback":
-                self._feedback_counter += 1
+                num = self._parse_id_suffix(entry.get("feedback_id"), "FB-")
+                self._feedback_counter = max(self._feedback_counter, num)

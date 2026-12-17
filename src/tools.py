@@ -267,6 +267,9 @@ def reschedule_session(caller_id: str, role: str, args: dict[str, Any], store: D
             f"Cannot reschedule session for student '{student['student_id']}' while status is '{student['status']}'.",
         )
 
+    if "T" not in new_dt_raw and " " not in new_dt_raw:
+        raise ToolError("invalid_request", "'new_datetime' must include both date and time (ISO 8601 datetime with timezone).")
+
     try:
         new_dt = parse_iso_datetime(new_dt_raw)
     except ValueError as exc:
@@ -315,9 +318,6 @@ def reschedule_session(caller_id: str, role: str, args: dict[str, Any], store: D
             raise ToolError("invalid_request", f"Requested time conflicts with existing session '{other['session_id']}'.")
 
     previous_start = session["start"]
-    session["start"] = new_dt_raw
-    store.reschedule_counts[month_key] = store.reschedule_counts.get(month_key, 0) + 1
-
     store.append_action_log({
         "action": "reschedule_session",
         "timestamp": store.now.isoformat(),
@@ -326,8 +326,10 @@ def reschedule_session(caller_id: str, role: str, args: dict[str, Any], store: D
         "session_id": session_id,
         "student_id": session["student_id"],
         "previous_start": previous_start,
-        "new_start": session["start"],
+        "new_start": new_dt_raw,
     })
+    session["start"] = new_dt_raw
+    store.reschedule_counts[month_key] = store.reschedule_counts.get(month_key, 0) + 1
     return {"session": _project_session(session)}
 
 
@@ -396,16 +398,18 @@ TOOL_SPECS = [
     {
         "name": "list_students",
         "description": (
-            "List the students the caller is authorized to act for (self for a teen, linked children for a parent, "
-            "assigned students for a coach). Optionally filter by a case-insensitive substring of the student's name. "
-            "Call this first when a caller refers to a student by name or when you need a student_id."
+            "List the students the caller (teen, parent, or coach) is authorized to act for: self for a teen, "
+            "linked children for a parent, or assigned students for a coach. "
+            "No arguments are required; optionally pass 'name' to filter by a case-insensitive substring. "
+            "Call this first when a caller refers to a student by name or when you need a student_id. "
+            "Errors: 'forbidden' for an unknown caller_id; 'invalid_request' for an invalid role or blank 'name'."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Optional full or partial student name to filter by (case-insensitive).",
+                    "description": "Optional full or partial student name to filter by (case-insensitive, non-blank).",
                 }
             },
             "required": [],
@@ -416,7 +420,9 @@ TOOL_SPECS = [
         "name": "get_roadmap",
         "description": (
             "Retrieve the personal roadmap (goals and milestones with status and due dates) for an authorized student. "
-            "Returns 'not_found' if a newly joined student does not have a roadmap yet."
+            "Callable by the student, their linked parent(s), or their assigned coach. Requires 'student_id'. "
+            "Call this when asked about goals, milestones, or what is left on a student's roadmap. "
+            "Errors: 'forbidden' if caller is not linked to the student; 'not_found' if the student does not exist or has no roadmap yet."
         ),
         "parameters": {
             "type": "object",
@@ -433,9 +439,11 @@ TOOL_SPECS = [
     {
         "name": "list_sessions",
         "description": (
-            "List mentor sessions for an authorized student, sorted earliest first. "
-            "Use status='upcoming' for scheduled future sessions, status='past' for sessions before now, "
-            "or omit status to see all sessions (including cancelled ones)."
+            "List mentor sessions for an authorized student, sorted earliest first (read-only; excludes internal notes). "
+            "Callable by the student, their linked parent(s), or their assigned coach. Requires 'student_id'. "
+            "Use status='upcoming' for strictly future scheduled sessions, status='past' for sessions before now, "
+            "or omit 'status' to return all sessions (including cancelled ones). "
+            "Errors: 'forbidden' if unauthorized; 'not_found' if student does not exist; 'invalid_request' for invalid 'status'."
         ),
         "parameters": {
             "type": "object",
@@ -458,7 +466,9 @@ TOOL_SPECS = [
         "name": "get_progress",
         "description": (
             "Fetch dated coach progress entries for an authorized student, sorted earliest first. "
-            "Both 'from' and 'to' are optional inclusive YYYY-MM-DD dates."
+            "Callable by the student, their linked parent(s), or their assigned coach. Requires 'student_id'; "
+            "'from' and 'to' are optional inclusive YYYY-MM-DD dates. "
+            "Errors: 'forbidden' if unauthorized; 'not_found' if student does not exist; 'invalid_request' if dates are invalid or 'from' > 'to'."
         ),
         "parameters": {
             "type": "object",
@@ -485,8 +495,10 @@ TOOL_SPECS = [
     {
         "name": "search_faqs",
         "description": (
-            "Search Alcovia program FAQs using a natural-language query. "
-            "Returns the latest policy entries visible to the caller's role (internal coach-only FAQs are hidden from teens and parents)."
+            "Search Alcovia program FAQs using a natural-language query. Callable by any valid teen, parent, or coach. "
+            "Requires 'query'. Returns the latest policy entries visible to the caller's role "
+            "(internal coach-only FAQs are hidden from teens and parents), or an empty list if nothing matches. "
+            "Errors: 'forbidden' for unknown caller_id; 'invalid_request' for blank 'query'."
         ),
         "parameters": {
             "type": "object",
@@ -503,12 +515,14 @@ TOOL_SPECS = [
     {
         "name": "reschedule_session",
         "description": (
-            "Move an upcoming scheduled session to a new date and time. Enforces program rules: "
-            "caller must be authorized for the student, student must be active, session must be 'scheduled' and in the future, "
-            "at least 12 hours' notice is required from now for both the existing and new time, "
-            "no sessions may be scheduled during winter break (30 Dec to 3 Jan), max 3 reschedules per student per month, "
-            "and no overlap with existing student or mentor sessions. "
-            "Returns 'needs_clarification' if new_datetime lacks a timezone offset."
+            "Move an upcoming scheduled session to a new date and time and record the action in the audit log "
+            "(does not send any external message or notification). "
+            "Callable by the student, their linked parent(s), or their assigned coach. Requires 'session_id' and 'new_datetime'. "
+            "Enforces: active student, 'scheduled' future session, >=12h notice from now for both existing and new times, "
+            "no overlap with winter break (30 Dec to 3 Jan IST), max 3 reschedules per student per month, and no student/mentor slot overlap. "
+            "Errors: 'forbidden' if unauthorized; 'not_found' if session does not exist; "
+            "'needs_clarification' if 'new_datetime' has a time but lacks a timezone offset; "
+            "'invalid_request' for date-only values, invalid format, or policy violations."
         ),
         "parameters": {
             "type": "object",
@@ -530,8 +544,11 @@ TOOL_SPECS = [
     {
         "name": "escalate_to_coach",
         "description": (
-            "Create a follow-up task for the student's assigned coach (for example, mentor changes, scheduling issues, or sensitive concerns). "
-            "Only allowed for an authorized student."
+            "Record a follow-up task for the student's assigned coach in the action log "
+            "(does not send any external message or email). "
+            "Callable by the student, their linked parent(s), or their assigned coach. Requires 'student_id', 'reason', and 'summary'. "
+            "Call this for mentor changes, unresolved scheduling issues, or sensitive concerns. "
+            "Errors: 'forbidden' if unauthorized; 'not_found' if student does not exist; 'invalid_request' if fields are blank."
         ),
         "parameters": {
             "type": "object",
@@ -556,7 +573,10 @@ TOOL_SPECS = [
     {
         "name": "log_feedback",
         "description": (
-            "Record feedback or a complaint about a session, workshop, or program experience for an authorized student."
+            "Record feedback or a complaint about a session, workshop, or program experience in the action log "
+            "(does not send any external message). "
+            "Callable by the student, their linked parent(s), or their assigned coach. Requires 'student_id' and 'text'. "
+            "Errors: 'forbidden' if unauthorized; 'not_found' if student does not exist; 'invalid_request' if 'text' is blank."
         ),
         "parameters": {
             "type": "object",

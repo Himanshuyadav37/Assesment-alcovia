@@ -474,3 +474,97 @@ def test_faq_irrelevant_mixed_and_spelling_queries():
     # Spelling variation ("program" vs "programme")
     prog = call_tool("search_faqs", "ST001", "teen", {"query": "what is the alcovia program"}).json()
     assert prog["data"]["results"][0]["faq_id"] == "F001"
+
+
+# ---------------------------------------------------------------------------
+# 9. Recovery, Projection, Datetime Validation & Log Reliability
+# ---------------------------------------------------------------------------
+
+def test_restart_recovery_highest_ids_and_latest_reschedule():
+    from src.store import DataStore
+
+    entries = [
+        {"action": "escalate_to_coach", "timestamp": "2026-12-21T10:00:00+05:30", "task_id": "T-0005", "student_id": "ST001"},
+        {"action": "log_feedback", "timestamp": "2026-12-21T10:00:00+05:30", "feedback_id": "FB-0009", "student_id": "ST001"},
+        {"action": "reschedule_session", "timestamp": "2026-12-21T10:00:00+05:30", "session_id": "S005", "student_id": "ST014", "new_start": "2026-12-27T17:00:00+05:30"},
+        {"action": "reschedule_session", "timestamp": "2026-12-21T10:05:00+05:30", "session_id": "S005", "student_id": "ST014", "new_start": "2026-12-28T17:30:00+05:30"},
+    ]
+    ACTIONS_LOG_PATH.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+    recovered = DataStore()
+    assert recovered.next_task_id() == "T-0006"
+    assert recovered.next_feedback_id() == "FB-0010"
+    assert recovered.sessions["S005"]["start"] == "2026-12-28T17:30:00+05:30"
+    assert recovered.reschedule_counts[("ST014", "2026-12")] == 2
+
+
+def test_malformed_and_non_object_log_entries_ignored_on_recovery():
+    from src.store import DataStore
+
+    ACTIONS_LOG_PATH.write_text(
+        "{broken json\n"
+        "\"just a string\"\n"
+        "[1, 2, 3]\n"
+        + json.dumps({"action": "log_feedback", "feedback_id": "FB-0003", "student_id": "ST001"})
+        + "\n",
+        encoding="utf-8",
+    )
+    recovered = DataStore()
+    assert recovered.next_feedback_id() == "FB-0004"
+
+
+def test_monthly_reschedule_count_uses_action_timestamp():
+    from src.store import DataStore
+
+    entries = [
+        {"action": "reschedule_session", "timestamp": "2026-11-15T10:00:00+05:30", "session_id": "S005", "student_id": "ST014", "new_start": "2026-12-28T17:30:00+05:30"},
+        {"action": "reschedule_session", "timestamp": "2026-12-21T10:00:00+05:30", "session_id": "S005", "student_id": "ST014", "new_start": "2026-12-28T18:00:00+05:30"},
+    ]
+    ACTIONS_LOG_PATH.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+    recovered = DataStore()
+    assert recovered.reschedule_counts[("ST014", "2026-11")] == 1
+    assert recovered.reschedule_counts[("ST014", "2026-12")] == 1
+
+
+def test_private_fields_never_projected():
+    s_body = call_tool("list_students", "P001", "parent", {}).json()
+    student_keys = set(s_body["data"]["students"][0].keys())
+    assert student_keys == {"student_id", "name", "grade", "coach_id", "status"}
+
+    sess_body = call_tool("list_sessions", "ST001", "teen", {"student_id": "ST001"}).json()
+    sess_keys = set(sess_body["data"]["sessions"][0].keys())
+    assert sess_keys == {"session_id", "student_id", "type", "mentor_name", "start", "duration_min", "status", "summary"}
+
+    prog_body = call_tool("get_progress", "P012", "parent", {"student_id": "ST012"}).json()
+    prog_keys = set(prog_body["data"]["entries"][0].keys())
+    assert prog_keys == {"log_id", "student_id", "date", "text"}
+
+
+def test_invalid_datetime_formats_and_date_only_rejected():
+    # Date-only rejected with invalid_request (not needs_clarification)
+    r_date_only = call_tool("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": "2026-12-28"}).json()
+    assert r_date_only["ok"] is False and r_date_only["error"]["code"] == "invalid_request"
+
+    # Invalid ISO string rejected with invalid_request
+    r_bad = call_tool("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": "next Monday 5pm"}).json()
+    assert r_bad["ok"] is False and r_bad["error"]["code"] == "invalid_request"
+
+    # Naive datetime with time returns needs_clarification
+    r_naive = call_tool("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": "2026-12-28T17:30:00"}).json()
+    assert r_naive["ok"] is False and r_naive["error"]["code"] == "needs_clarification"
+
+
+def test_reschedule_log_failure_leaves_state_unchanged(monkeypatch):
+    from src.main import store
+
+    original_start = store.sessions["S005"]["start"]
+
+    def fail_append(_entry):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "append_action_log", fail_append)
+    with pytest.raises(OSError):
+        call_tool("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": "2026-12-28T17:30:00+05:30"})
+
+    assert store.sessions["S005"]["start"] == original_start
+    assert store.reschedule_counts.get(("ST014", "2026-12"), 0) == 0
