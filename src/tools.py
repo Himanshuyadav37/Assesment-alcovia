@@ -1,0 +1,537 @@
+from __future__ import annotations
+
+import re
+from datetime import date, timedelta
+from typing import Any
+
+from src.auth import ToolError, accessible_student_ids, authorize_student, validate_caller
+from src.store import DataStore, parse_iso_datetime
+
+STOP_WORDS = {
+    "a", "an", "and", "are", "be", "can", "do", "does", "for", "from",
+    "how", "i", "in", "is", "it", "my", "of", "on", "or", "the", "there",
+    "to", "what", "when", "where", "which", "who", "will", "with",
+}
+
+WINTER_BREAK_MONTH_DAYS = {(12, 30), (12, 31), (1, 1), (1, 2), (1, 3)}
+MIN_RESCHEDULE_NOTICE = timedelta(hours=12)
+MAX_RESCHEDULES_PER_MONTH = 3
+
+
+def _normalize_name(name: str) -> str:
+    return " ".join(name.split())
+
+
+def _project_student(student: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "student_id": student["student_id"],
+        "name": _normalize_name(student["name"]),
+        "grade": student["grade"],
+        "coach_id": student["coach_id"],
+        "status": student["status"],
+    }
+
+
+def _project_session(session: dict[str, Any]) -> dict[str, Any]:
+    summary = session.get("summary_for_family")
+    return {
+        "session_id": session["session_id"],
+        "student_id": session["student_id"],
+        "type": session["type"],
+        "mentor_name": session["mentor_name"],
+        "start": session["start"],
+        "duration_min": session["duration_min"],
+        "status": session["status"],
+        "summary": summary if summary else None,
+    }
+
+
+def _tokenize(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    tokens: set[str] = set()
+    for word in words:
+        if word in STOP_WORDS:
+            continue
+        tokens.add(word)
+        if len(word) > 4 and word.endswith("ing"):
+            tokens.add(word[:-3])
+        elif len(word) > 3 and word.endswith("es"):
+            tokens.add(word[:-2])
+        elif len(word) > 3 and word.endswith("s"):
+            tokens.add(word[:-1])
+    return tokens
+
+
+def _require_non_empty_str(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ToolError("invalid_request", f"'{field}' must be a non-empty string.")
+    return value.strip()
+
+
+def list_students(caller_id: str, role: str, args: dict[str, Any], store: DataStore) -> dict[str, Any]:
+    allowed = accessible_student_ids(caller_id, role, store)
+    name_filter = args.get("name")
+    if name_filter is not None and not isinstance(name_filter, str):
+        raise ToolError("invalid_request", "'name' must be a string when provided.")
+
+    needle = _normalize_name(name_filter).lower() if name_filter else ""
+    students = []
+    for sid in sorted(allowed):
+        student = store.students[sid]
+        if needle:
+            normalized = _normalize_name(student["name"]).lower()
+            if needle not in normalized:
+                continue
+        students.append(_project_student(student))
+    return {"students": students}
+
+
+def get_roadmap(caller_id: str, role: str, args: dict[str, Any], store: DataStore) -> dict[str, Any]:
+    student = authorize_student(caller_id, role, args.get("student_id"), store)
+    sid = student["student_id"]
+    roadmap = store.roadmaps.get(sid)
+    if roadmap is None:
+        raise ToolError("not_found", f"No roadmap is available yet for student '{sid}'.")
+    return {
+        "student_id": roadmap["student_id"],
+        "updated_at": roadmap["updated_at"],
+        "goals": roadmap["goals"],
+    }
+
+
+def list_sessions(caller_id: str, role: str, args: dict[str, Any], store: DataStore) -> dict[str, Any]:
+    student = authorize_student(caller_id, role, args.get("student_id"), store)
+    sid = student["student_id"]
+    status_filter = args.get("status")
+    if status_filter is not None and status_filter not in ("upcoming", "past"):
+        raise ToolError("invalid_request", "'status' must be 'upcoming', 'past', or omitted.")
+
+    matched: list[tuple[Any, dict[str, Any]]] = []
+    for sess in store.sessions.values():
+        if sess["student_id"] != sid:
+            continue
+        start_dt = parse_iso_datetime(sess["start"])
+        if status_filter == "upcoming":
+            if start_dt < store.now or sess["status"] != "scheduled":
+                continue
+        elif status_filter == "past":
+            if start_dt >= store.now:
+                continue
+        matched.append((start_dt, sess))
+
+    matched.sort(key=lambda item: item[0])
+    return {"sessions": [_project_session(sess) for _, sess in matched]}
+
+
+def _parse_iso_date(value: Any, field: str) -> date:
+    if not isinstance(value, str) or len(value.strip()) != 10:
+        raise ToolError("invalid_request", f"'{field}' must be a valid YYYY-MM-DD date.")
+    try:
+        return date.fromisoformat(value.strip())
+    except ValueError as exc:
+        raise ToolError("invalid_request", f"'{field}' must be a valid YYYY-MM-DD date.") from exc
+
+
+def get_progress(caller_id: str, role: str, args: dict[str, Any], store: DataStore) -> dict[str, Any]:
+    student = authorize_student(caller_id, role, args.get("student_id"), store)
+    sid = student["student_id"]
+
+    from_raw = args.get("from")
+    to_raw = args.get("to")
+    from_date = _parse_iso_date(from_raw, "from") if from_raw is not None else None
+    to_date = _parse_iso_date(to_raw, "to") if to_raw is not None else None
+
+    if from_date and to_date and from_date > to_date:
+        raise ToolError("invalid_request", "'from' date cannot be after 'to' date.")
+
+    entries = []
+    for entry in store.progress_logs:
+        if entry["student_id"] != sid:
+            continue
+        entry_date = date.fromisoformat(entry["date"])
+        if from_date and entry_date < from_date:
+            continue
+        if to_date and entry_date > to_date:
+            continue
+        entries.append({
+            "log_id": entry["log_id"],
+            "student_id": entry["student_id"],
+            "date": entry["date"],
+            "text": entry["text"],
+        })
+
+    entries.sort(key=lambda e: e["date"])
+    return {"entries": entries}
+
+
+def search_faqs(caller_id: str, role: str, args: dict[str, Any], store: DataStore) -> dict[str, Any]:
+    validate_caller(caller_id, role, store)
+    query = _require_non_empty_str(args.get("query"), "query")
+
+    # Keep only the most recently updated FAQ when questions are duplicated/superseded.
+    latest_by_question: dict[str, dict[str, Any]] = {}
+    for faq in store.faqs:
+        if role != "coach" and faq.get("audience") == "internal":
+            continue
+        q_key = _normalize_name(faq["question"]).lower()
+        existing = latest_by_question.get(q_key)
+        if existing is None or faq["updated_at"] > existing["updated_at"]:
+            latest_by_question[q_key] = faq
+
+    query_tokens = _tokenize(query)
+    query_lower = query.lower()
+    scored: list[tuple[int, str, dict[str, Any]]] = []
+
+    for faq in latest_by_question.values():
+        q_lower = faq["question"].lower()
+        a_lower = faq["answer"].lower()
+        q_tokens = _tokenize(faq["question"])
+        a_tokens = _tokenize(faq["answer"])
+        c_tokens = _tokenize(faq.get("category", ""))
+
+        score = 0
+        if query_lower in q_lower:
+            score += 10
+        elif query_lower in a_lower:
+            score += 4
+
+        score += 3 * len(query_tokens & q_tokens)
+        score += len(query_tokens & a_tokens)
+        score += len(query_tokens & c_tokens)
+
+        if score > 0:
+            scored.append((score, faq["updated_at"], faq))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    results = [
+        {
+            "faq_id": faq["faq_id"],
+            "question": faq["question"],
+            "answer": faq["answer"],
+            "updated_at": faq["updated_at"],
+        }
+        for _, _, faq in scored
+    ]
+    return {"results": results}
+
+
+def reschedule_session(caller_id: str, role: str, args: dict[str, Any], store: DataStore) -> dict[str, Any]:
+    validate_caller(caller_id, role, store)
+    session_id = _require_non_empty_str(args.get("session_id"), "session_id")
+    new_dt_raw = _require_non_empty_str(args.get("new_datetime"), "new_datetime")
+
+    session = store.sessions.get(session_id)
+    if session is None:
+        raise ToolError("not_found", f"Session '{session_id}' does not exist.")
+
+    student = authorize_student(caller_id, role, session["student_id"], store)
+    if student["status"] != "active":
+        raise ToolError(
+            "invalid_request",
+            f"Cannot reschedule session for student '{student['student_id']}' while status is '{student['status']}'.",
+        )
+
+    try:
+        new_dt = parse_iso_datetime(new_dt_raw)
+    except ValueError as exc:
+        raise ToolError("invalid_request", "'new_datetime' must be a valid ISO 8601 datetime with timezone.") from exc
+
+    if new_dt.tzinfo is None:
+        raise ToolError(
+            "needs_clarification",
+            "Please provide 'new_datetime' with an explicit timezone offset (e.g., +05:30).",
+        )
+
+    if session["status"] != "scheduled":
+        raise ToolError("invalid_request", f"Only 'scheduled' sessions can be rescheduled (current status: '{session['status']}').")
+
+    old_start = parse_iso_datetime(session["start"])
+    if old_start < store.now:
+        raise ToolError("invalid_request", f"Session '{session_id}' is already in the past and cannot be rescheduled.")
+
+    if old_start - store.now < MIN_RESCHEDULE_NOTICE:
+        raise ToolError("invalid_request", "Sessions cannot be rescheduled with less than 12 hours' notice.")
+
+    if new_dt - store.now < MIN_RESCHEDULE_NOTICE:
+        raise ToolError("invalid_request", "New session time must be at least 12 hours from the current time.")
+
+    new_dt_local = new_dt.astimezone(store.now.tzinfo)
+    if (new_dt_local.month, new_dt_local.day) in WINTER_BREAK_MONTH_DAYS:
+        raise ToolError("invalid_request", "No sessions can be scheduled during the winter break (30 December to 3 January).")
+
+    month_key = (student["student_id"], store.now.strftime("%Y-%m"))
+    if store.reschedule_counts.get(month_key, 0) >= MAX_RESCHEDULES_PER_MONTH:
+        raise ToolError("invalid_request", f"Student '{student['student_id']}' has reached the monthly limit of {MAX_RESCHEDULES_PER_MONTH} reschedules.")
+
+    new_end = new_dt + timedelta(minutes=session["duration_min"])
+    for other in store.sessions.values():
+        if other["session_id"] == session_id or other["status"] != "scheduled":
+            continue
+        if other["student_id"] != session["student_id"] and other["mentor_id"] != session["mentor_id"]:
+            continue
+        other_start = parse_iso_datetime(other["start"])
+        other_end = other_start + timedelta(minutes=other["duration_min"])
+        if new_dt < other_end and other_start < new_end:
+            raise ToolError("invalid_request", f"Requested time conflicts with existing session '{other['session_id']}'.")
+
+    previous_start = session["start"]
+    session["start"] = new_dt_raw
+    store.reschedule_counts[month_key] = store.reschedule_counts.get(month_key, 0) + 1
+
+    store.append_action_log({
+        "action": "reschedule_session",
+        "timestamp": store.now.isoformat(),
+        "caller_id": caller_id,
+        "role": role,
+        "session_id": session_id,
+        "student_id": session["student_id"],
+        "previous_start": previous_start,
+        "new_start": session["start"],
+    })
+    return {"session": _project_session(session)}
+
+
+def escalate_to_coach(caller_id: str, role: str, args: dict[str, Any], store: DataStore) -> dict[str, Any]:
+    student = authorize_student(caller_id, role, args.get("student_id"), store)
+    reason = _require_non_empty_str(args.get("reason"), "reason")
+    summary = _require_non_empty_str(args.get("summary"), "summary")
+
+    task_id = store.next_task_id()
+    coach_id = student["coach_id"]
+    store.append_action_log({
+        "action": "escalate_to_coach",
+        "timestamp": store.now.isoformat(),
+        "caller_id": caller_id,
+        "role": role,
+        "task_id": task_id,
+        "student_id": student["student_id"],
+        "coach_id": coach_id,
+        "reason": reason,
+        "summary": summary,
+    })
+    return {
+        "task": {
+            "task_id": task_id,
+            "student_id": student["student_id"],
+            "coach_id": coach_id,
+            "reason": reason,
+        }
+    }
+
+
+def log_feedback(caller_id: str, role: str, args: dict[str, Any], store: DataStore) -> dict[str, Any]:
+    student = authorize_student(caller_id, role, args.get("student_id"), store)
+    text = _require_non_empty_str(args.get("text"), "text")
+
+    feedback_id = store.next_feedback_id()
+    store.append_action_log({
+        "action": "log_feedback",
+        "timestamp": store.now.isoformat(),
+        "caller_id": caller_id,
+        "role": role,
+        "feedback_id": feedback_id,
+        "student_id": student["student_id"],
+        "text": text,
+    })
+    return {
+        "feedback": {
+            "feedback_id": feedback_id,
+            "student_id": student["student_id"],
+        }
+    }
+
+
+TOOL_HANDLERS = {
+    "list_students": list_students,
+    "get_roadmap": get_roadmap,
+    "list_sessions": list_sessions,
+    "get_progress": get_progress,
+    "search_faqs": search_faqs,
+    "reschedule_session": reschedule_session,
+    "escalate_to_coach": escalate_to_coach,
+    "log_feedback": log_feedback,
+}
+
+TOOL_SPECS = [
+    {
+        "name": "list_students",
+        "description": (
+            "List the students the caller is authorized to act for (self for a teen, linked children for a parent, "
+            "assigned students for a coach). Optionally filter by a case-insensitive substring of the student's name. "
+            "Call this first when a caller refers to a student by name or when you need a student_id."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Optional full or partial student name to filter by (case-insensitive).",
+                }
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_roadmap",
+        "description": (
+            "Retrieve the personal roadmap (goals and milestones with status and due dates) for an authorized student. "
+            "Returns 'not_found' if a newly joined student does not have a roadmap yet."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "student_id": {
+                    "type": "string",
+                    "description": "The student's unique ID (e.g. 'ST001').",
+                }
+            },
+            "required": ["student_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_sessions",
+        "description": (
+            "List mentor sessions for an authorized student, sorted earliest first. "
+            "Use status='upcoming' for scheduled future sessions, status='past' for sessions before now, "
+            "or omit status to see all sessions (including cancelled ones)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "student_id": {
+                    "type": "string",
+                    "description": "The student's unique ID (e.g. 'ST001').",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["upcoming", "past"],
+                    "description": "Optional filter: 'upcoming' or 'past'. Omit to return all sessions.",
+                },
+            },
+            "required": ["student_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_progress",
+        "description": (
+            "Fetch dated coach progress entries for an authorized student, sorted earliest first. "
+            "Both 'from' and 'to' are optional inclusive YYYY-MM-DD dates."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "student_id": {
+                    "type": "string",
+                    "description": "The student's unique ID (e.g. 'ST012').",
+                },
+                "from": {
+                    "type": "string",
+                    "format": "date",
+                    "description": "Optional inclusive start date in YYYY-MM-DD format.",
+                },
+                "to": {
+                    "type": "string",
+                    "format": "date",
+                    "description": "Optional inclusive end date in YYYY-MM-DD format.",
+                },
+            },
+            "required": ["student_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "search_faqs",
+        "description": (
+            "Search Alcovia program FAQs using a natural-language query. "
+            "Returns the latest policy entries visible to the caller's role (internal coach-only FAQs are hidden from teens and parents)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The question or keywords to search for.",
+                }
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "reschedule_session",
+        "description": (
+            "Move an upcoming scheduled session to a new date and time. Enforces program rules: "
+            "caller must be authorized for the student, student must be active, session must be 'scheduled' and in the future, "
+            "at least 12 hours' notice is required from now for both the existing and new time, "
+            "no sessions may be scheduled during winter break (30 Dec to 3 Jan), max 3 reschedules per student per month, "
+            "and no overlap with existing student or mentor sessions. "
+            "Returns 'needs_clarification' if new_datetime lacks a timezone offset."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "The session ID to reschedule (e.g. 'S005').",
+                },
+                "new_datetime": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "New start time as ISO 8601 datetime with timezone offset (e.g. '2026-12-28T17:30:00+05:30').",
+                },
+            },
+            "required": ["session_id", "new_datetime"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "escalate_to_coach",
+        "description": (
+            "Create a follow-up task for the student's assigned coach (for example, mentor changes, scheduling issues, or sensitive concerns). "
+            "Only allowed for an authorized student."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "student_id": {
+                    "type": "string",
+                    "description": "The student's unique ID (e.g. 'ST009').",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Short category or reason code (e.g. 'mentor_change', 'schedule_conflict', 'wellbeing').",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Concise summary of the request or issue for the coach.",
+                },
+            },
+            "required": ["student_id", "reason", "summary"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "log_feedback",
+        "description": (
+            "Record feedback or a complaint about a session, workshop, or program experience for an authorized student."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "student_id": {
+                    "type": "string",
+                    "description": "The student's unique ID (e.g. 'ST010').",
+                },
+                "text": {
+                    "type": "string",
+                    "description": "The feedback or complaint text.",
+                },
+            },
+            "required": ["student_id", "text"],
+            "additionalProperties": False,
+        },
+    },
+]
