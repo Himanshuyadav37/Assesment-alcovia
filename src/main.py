@@ -5,20 +5,13 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
 
 from src.auth import ToolError
 from src.store import DataStore
-from src.tools import TOOL_HANDLERS, TOOL_SPECS
+from src.tools import TOOL_HANDLERS, TOOL_SPECS, validate_tool_args
 
 app = FastAPI(title="Alcovia Assistant Tool Layer", version="1.0.0")
 store = DataStore()
-
-
-class ToolRequest(BaseModel):
-    caller_id: Any = None
-    role: Any = None
-    args: dict[str, Any] = Field(default_factory=dict)
 
 
 @app.exception_handler(RequestValidationError)
@@ -41,7 +34,7 @@ def get_tools() -> dict[str, Any]:
 
 
 @app.post("/tools/{tool_name}")
-def call_tool(tool_name: str, payload: ToolRequest) -> JSONResponse:
+async def call_tool(tool_name: str, request: Request) -> JSONResponse:
     handler = TOOL_HANDLERS.get(tool_name)
     if handler is None:
         return JSONResponse(
@@ -54,8 +47,30 @@ def call_tool(tool_name: str, payload: ToolRequest) -> JSONResponse:
                 },
             },
         )
+
     try:
-        data = handler(payload.caller_id, payload.role, payload.args, store)
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": {"code": "invalid_request", "message": "Request body must be valid JSON."}},
+        )
+
+    if not isinstance(payload, dict):
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": {"code": "invalid_request", "message": "Request body must be a JSON object."}},
+        )
+
+    if "args" not in payload or not isinstance(payload["args"], dict):
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": {"code": "invalid_request", "message": "'args' must be provided as a JSON object."}},
+        )
+
+    try:
+        validate_tool_args(tool_name, payload["args"])
+        data = handler(payload.get("caller_id"), payload.get("role"), payload["args"], store)
         return JSONResponse(status_code=200, content={"ok": True, "data": data})
     except ToolError as err:
         return JSONResponse(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from src.auth import ToolError, accessible_student_ids, authorize_student, validate_caller
@@ -13,9 +13,18 @@ STOP_WORDS = {
     "to", "what", "when", "where", "which", "who", "will", "with",
 }
 
-WINTER_BREAK_MONTH_DAYS = {(12, 30), (12, 31), (1, 1), (1, 2), (1, 3)}
 MIN_RESCHEDULE_NOTICE = timedelta(hours=12)
 MAX_RESCHEDULES_PER_MONTH = 3
+
+TOKEN_ALIASES = {
+    "programme": "program",
+    "programmes": "program",
+    "cancelled": "cancel",
+    "rescheduling": "reschedul",
+    "reschedule": "reschedul",
+    "timings": "time",
+    "fees": "fee",
+}
 
 
 def _normalize_name(name: str) -> str:
@@ -52,6 +61,7 @@ def _tokenize(text: str) -> set[str]:
     for word in words:
         if word in STOP_WORDS:
             continue
+        word = TOKEN_ALIASES.get(word, word)
         tokens.add(word)
         if len(word) > 4 and word.endswith("ing"):
             tokens.add(word[:-3])
@@ -62,6 +72,33 @@ def _tokenize(text: str) -> set[str]:
     return tokens
 
 
+def validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
+    """Validate tool arguments against the declared JSON schema for tool_name."""
+    spec = next((s for s in TOOL_SPECS if s["name"] == tool_name), None)
+    if spec is None:
+        return
+    schema = spec["parameters"]
+    properties = schema["properties"]
+    required = set(schema.get("required", []))
+
+    for key in args:
+        if key not in properties:
+            raise ToolError("invalid_request", f"Unknown parameter '{key}' for tool '{tool_name}'.")
+
+    for req in required:
+        if req not in args or args[req] is None:
+            raise ToolError("invalid_request", f"Missing required parameter '{req}' for tool '{tool_name}'.")
+
+    for key, val in args.items():
+        prop = properties[key]
+        if prop.get("type") == "string":
+            if not isinstance(val, str):
+                raise ToolError("invalid_request", f"Parameter '{key}' must be a string.")
+        if "enum" in prop and val not in prop["enum"]:
+            allowed = ", ".join(prop["enum"])
+            raise ToolError("invalid_request", f"Parameter '{key}' must be one of: {allowed}.")
+
+
 def _require_non_empty_str(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ToolError("invalid_request", f"'{field}' must be a non-empty string.")
@@ -70,11 +107,10 @@ def _require_non_empty_str(value: Any, field: str) -> str:
 
 def list_students(caller_id: str, role: str, args: dict[str, Any], store: DataStore) -> dict[str, Any]:
     allowed = accessible_student_ids(caller_id, role, store)
-    name_filter = args.get("name")
-    if name_filter is not None and not isinstance(name_filter, str):
-        raise ToolError("invalid_request", "'name' must be a string when provided.")
-
-    needle = _normalize_name(name_filter).lower() if name_filter else ""
+    if "name" in args:
+        needle = _normalize_name(_require_non_empty_str(args["name"], "name")).lower()
+    else:
+        needle = ""
     students = []
     for sid in sorted(allowed):
         student = store.students[sid]
@@ -112,7 +148,7 @@ def list_sessions(caller_id: str, role: str, args: dict[str, Any], store: DataSt
             continue
         start_dt = parse_iso_datetime(sess["start"])
         if status_filter == "upcoming":
-            if start_dt < store.now or sess["status"] != "scheduled":
+            if start_dt <= store.now or sess["status"] != "scheduled":
                 continue
         elif status_filter == "past":
             if start_dt >= store.now:
@@ -256,8 +292,12 @@ def reschedule_session(caller_id: str, role: str, args: dict[str, Any], store: D
         raise ToolError("invalid_request", "New session time must be at least 12 hours from the current time.")
 
     new_dt_local = new_dt.astimezone(store.now.tzinfo)
-    if (new_dt_local.month, new_dt_local.day) in WINTER_BREAK_MONTH_DAYS:
-        raise ToolError("invalid_request", "No sessions can be scheduled during the winter break (30 December to 3 January).")
+    new_end_local = new_dt_local + timedelta(minutes=session["duration_min"])
+    for year in (new_dt_local.year - 1, new_dt_local.year):
+        break_start = datetime(year, 12, 30, 0, 0, 0, tzinfo=store.now.tzinfo)
+        break_end = datetime(year + 1, 1, 4, 0, 0, 0, tzinfo=store.now.tzinfo)
+        if new_dt_local < break_end and break_start < new_end_local:
+            raise ToolError("invalid_request", "No sessions can be scheduled during the winter break (30 December to 3 January).")
 
     month_key = (student["student_id"], store.now.strftime("%Y-%m"))
     if store.reschedule_counts.get(month_key, 0) >= MAX_RESCHEDULES_PER_MONTH:

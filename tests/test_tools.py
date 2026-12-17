@@ -296,3 +296,181 @@ def test_actions_persist_log_and_reset_clears():
     s005_after = next(s for s in sessions_after["data"]["sessions"] if s["session_id"] == "S005")
     assert s005_after["start"] == "2026-12-29T16:30:00+05:30"
     assert ACTIONS_LOG_PATH.read_text(encoding="utf-8") == ""
+
+
+# ---------------------------------------------------------------------------
+# 6. Strict API, Schema & Input Validation
+# ---------------------------------------------------------------------------
+
+def test_malformed_requests_and_missing_envelope_fields():
+    # Missing caller_id
+    r1 = client.post("/tools/list_students", json={"role": "teen", "args": {}}).json()
+    assert r1["ok"] is False and r1["error"]["code"] == "invalid_request"
+
+    # Missing role
+    r2 = client.post("/tools/list_students", json={"caller_id": "ST001", "args": {}}).json()
+    assert r2["ok"] is False and r2["error"]["code"] == "invalid_request"
+
+    # Missing args
+    r3 = client.post("/tools/list_students", json={"caller_id": "ST001", "role": "teen"})
+    assert r3.status_code == 400 and r3.json()["error"]["code"] == "invalid_request"
+
+    # args is null
+    r4 = client.post("/tools/list_students", json={"caller_id": "ST001", "role": "teen", "args": None})
+    assert r4.status_code == 400 and r4.json()["error"]["code"] == "invalid_request"
+
+    # args is a list
+    r5 = client.post("/tools/list_students", json={"caller_id": "ST001", "role": "teen", "args": []})
+    assert r5.status_code == 400 and r5.json()["error"]["code"] == "invalid_request"
+
+    # Invalid JSON payload
+    r6 = client.post("/tools/list_students", content="{not valid json", headers={"Content-Type": "application/json"})
+    assert r6.status_code == 400 and r6.json()["error"]["code"] == "invalid_request"
+
+
+def test_unknown_parameters_rejected_for_all_tools():
+    cases = [
+        ("list_students", "ST001", "teen", {"unexpected": "x"}),
+        ("get_roadmap", "ST001", "teen", {"student_id": "ST001", "unexpected": "x"}),
+        ("list_sessions", "ST001", "teen", {"student_id": "ST001", "unexpected": "x"}),
+        ("get_progress", "ST001", "teen", {"student_id": "ST001", "unexpected": "x"}),
+        ("search_faqs", "ST001", "teen", {"query": "refund", "unexpected": "x"}),
+        ("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": "2026-12-28T17:30:00+05:30", "unexpected": "x"}),
+        ("escalate_to_coach", "P009", "parent", {"student_id": "ST009", "reason": "other", "summary": "hi", "unexpected": "x"}),
+        ("log_feedback", "ST010", "teen", {"student_id": "ST010", "text": "good", "unexpected": "x"}),
+    ]
+    for tool, cid, role, args in cases:
+        body = call_tool(tool, cid, role, args).json()
+        assert body["ok"] is False, f"{tool} should reject unknown parameters"
+        assert body["error"]["code"] == "invalid_request"
+
+
+def test_wrong_parameter_types_and_blank_name_rejected():
+    assert call_tool("list_students", "ST001", "teen", {"name": 123}).json()["error"]["code"] == "invalid_request"
+    assert call_tool("list_students", "ST001", "teen", {"name": "   "}).json()["error"]["code"] == "invalid_request"
+    assert call_tool("get_roadmap", "ST001", "teen", {"student_id": 123}).json()["error"]["code"] == "invalid_request"
+    assert call_tool("list_sessions", "ST001", "teen", {"student_id": "ST001", "status": "cancelled"}).json()["error"]["code"] == "invalid_request"
+    assert call_tool("get_progress", "ST001", "teen", {"student_id": "ST001", "from": "2026-02-29"}).json()["error"]["code"] == "invalid_request"
+    assert call_tool("get_progress", "ST001", "teen", {"student_id": "ST001", "from": "2026-12-10", "to": "2026-12-01"}).json()["error"]["code"] == "invalid_request"
+    assert call_tool("search_faqs", "ST001", "teen", {"query": "   "}).json()["error"]["code"] == "invalid_request"
+
+
+# ---------------------------------------------------------------------------
+# 7. Dataset Consistency & Exhaustive Privacy
+# ---------------------------------------------------------------------------
+
+def test_dataset_relationships_are_consistent():
+    students = {s["student_id"]: s for s in json.loads((DATA_DIR / "students.json").read_text(encoding="utf-8"))}
+    parents = {p["parent_id"]: p for p in json.loads((DATA_DIR / "parents.json").read_text(encoding="utf-8"))}
+    coaches = {c["coach_id"]: c for c in json.loads((DATA_DIR / "coaches.json").read_text(encoding="utf-8"))}
+
+    for pid, parent in parents.items():
+        for sid in parent["student_ids"]:
+            assert pid in students[sid]["parent_ids"]
+    for sid, student in students.items():
+        for pid in student["parent_ids"]:
+            assert sid in parents[pid]["student_ids"]
+        assert sid in coaches[student["coach_id"]]["student_ids"]
+
+
+def test_teen_cannot_access_any_other_student():
+    students = json.loads((DATA_DIR / "students.json").read_text(encoding="utf-8"))
+    for other in students:
+        sid = other["student_id"]
+        if sid == "ST001":
+            continue
+        assert call_tool("get_progress", "ST001", "teen", {"student_id": sid}).json()["error"]["code"] == "forbidden"
+
+
+def test_teen_id_with_parent_role_forbidden():
+    assert call_tool("list_students", "ST001", "parent", {}).json()["error"]["code"] == "forbidden"
+
+
+# ---------------------------------------------------------------------------
+# 8. Exact Time, Winter Break & Notice Boundaries
+# ---------------------------------------------------------------------------
+
+def test_upcoming_exact_now_and_one_second_boundaries():
+    from src.main import store
+
+    # Temporarily set S001 to exact now, 1s before now, and 1s after now
+    store.sessions["S001"]["start"] = "2026-12-21T10:00:00+05:30"
+    up_exact = call_tool("list_sessions", "ST001", "teen", {"student_id": "ST001", "status": "upcoming"}).json()
+    assert "S001" not in [s["session_id"] for s in up_exact["data"]["sessions"]]
+
+    store.sessions["S001"]["start"] = "2026-12-21T09:59:59+05:30"
+    past_1s = call_tool("list_sessions", "ST001", "teen", {"student_id": "ST001", "status": "past"}).json()
+    assert "S001" in [s["session_id"] for s in past_1s["data"]["sessions"]]
+
+    store.sessions["S001"]["start"] = "2026-12-21T10:00:01+05:30"
+    up_1s = call_tool("list_sessions", "ST001", "teen", {"student_id": "ST001", "status": "upcoming"}).json()
+    assert "S001" in [s["session_id"] for s in up_1s["data"]["sessions"]]
+
+
+def test_winter_break_interval_boundaries():
+    # Dec 29 23:45 + 45m ends Dec 30 00:30 -> overlaps winter break -> refused
+    r_overlap_dec = call_tool("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": "2026-12-29T23:45:00+05:30"}).json()
+    assert r_overlap_dec["ok"] is False and r_overlap_dec["error"]["code"] == "invalid_request"
+
+    # Jan 3 23:30 + 45m starts inside winter break -> refused
+    r_overlap_jan = call_tool("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": "2027-01-03T23:30:00+05:30"}).json()
+    assert r_overlap_jan["ok"] is False and r_overlap_jan["error"]["code"] == "invalid_request"
+
+    # Dec 29 23:15 + 45m ends exactly at Dec 30 00:00 -> allowed
+    r_exact_end = call_tool("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": "2026-12-29T23:15:00+05:30"}).json()
+    assert r_exact_end["ok"] is True
+
+
+def test_exact_12_hour_notice_boundary():
+    # now is 2026-12-21T10:00:00+05:30
+    # 11h59m from now -> refused
+    r_short = call_tool("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": "2026-12-21T21:59:00+05:30"}).json()
+    assert r_short["ok"] is False and r_short["error"]["code"] == "invalid_request"
+
+    # Exactly 12h00m from now -> allowed
+    r_exact = call_tool("reschedule_session", "P014", "parent", {"session_id": "S005", "new_datetime": "2026-12-21T22:00:00+05:30"}).json()
+    assert r_exact["ok"] is True
+
+
+def test_reschedule_mentor_conflict_paused_student_and_unknown_session():
+    # Unknown session
+    assert call_tool("reschedule_session", "P014", "parent", {"session_id": "S999", "new_datetime": "2026-12-28T17:30:00+05:30"}).json()["error"]["code"] == "not_found"
+
+    # Paused student ST013 (even if they had a future scheduled session)
+    from src.main import store
+    store.sessions["S061"]["status"] = "scheduled"
+    store.sessions["S061"]["start"] = "2026-12-24T16:30:00+05:30"
+    r_paused = call_tool("reschedule_session", "ST013", "teen", {"session_id": "S061", "new_datetime": "2026-12-28T16:30:00+05:30"}).json()
+    assert r_paused["ok"] is False and r_paused["error"]["code"] == "invalid_request"
+
+    # Mentor overlap: S001 (ST001, M01) at 2026-12-22T18:00+05:30; S002 (ST005, M01) cannot move to 2026-12-22T18:15+05:30
+    r_mentor = call_tool("reschedule_session", "ST005", "teen", {"session_id": "S002", "new_datetime": "2026-12-22T18:15:00+05:30"}).json()
+    assert r_mentor["ok"] is False and r_mentor["error"]["code"] == "invalid_request"
+
+
+def test_reset_twice_and_counter_recovery():
+    assert call_tool("log_feedback", "ST010", "teen", {"student_id": "ST010", "text": "First"}).json()["data"]["feedback"]["feedback_id"] == "FB-0001"
+    assert call_tool("log_feedback", "ST010", "teen", {"student_id": "ST010", "text": "Second"}).json()["data"]["feedback"]["feedback_id"] == "FB-0002"
+
+    # Recovering a fresh DataStore from actions_log.jsonl continues counters
+    from src.store import DataStore
+    recovered = DataStore()
+    assert recovered.next_feedback_id() == "FB-0003"
+
+    assert client.post("/reset").json()["ok"] is True
+    assert client.post("/reset").json()["ok"] is True
+    assert ACTIONS_LOG_PATH.read_text(encoding="utf-8") == ""
+
+
+def test_faq_irrelevant_mixed_and_spelling_queries():
+    # Completely unrelated queries return empty results
+    assert call_tool("search_faqs", "ST001", "teen", {"query": "quantum physics relativity"}).json()["data"]["results"] == []
+    assert call_tool("search_faqs", "P001", "parent", {"query": "pizza delivery menu"}).json()["data"]["results"] == []
+
+    # Mixed query still finds the relevant FAQ without crashing or returning internal FAQs
+    mixed = call_tool("search_faqs", "P001", "parent", {"query": "football refund"}).json()
+    assert mixed["data"]["results"][0]["faq_id"] == "F018"
+
+    # Spelling variation ("program" vs "programme")
+    prog = call_tool("search_faqs", "ST001", "teen", {"query": "what is the alcovia program"}).json()
+    assert prog["data"]["results"][0]["faq_id"] == "F001"

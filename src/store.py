@@ -39,6 +39,7 @@ class DataStore:
         self._task_counter = 0
         self._feedback_counter = 0
         self.reset(clear_log=False)
+        self._recover_from_log()
 
     def _load_raw_files(self) -> dict[str, Any]:
         names = [
@@ -101,3 +102,28 @@ class DataStore:
         """Append a single action record as a JSON line to actions_log.jsonl."""
         with self.actions_log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def _recover_from_log(self) -> None:
+        """Recover counters and rescheduled times from actions_log.jsonl on startup."""
+        if not self.actions_log_path.exists():
+            return
+        for raw_line in self.actions_log_path.read_text(encoding="utf-8").splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                entry = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            action = entry.get("action")
+            if action == "reschedule_session":
+                sid = entry.get("session_id")
+                if sid in self.sessions and entry.get("new_start"):
+                    self.sessions[sid]["start"] = entry["new_start"]
+                st_id = entry.get("student_id")
+                if st_id:
+                    key = (st_id, self.now.strftime("%Y-%m"))
+                    self.reschedule_counts[key] = self.reschedule_counts.get(key, 0) + 1
+            elif action == "escalate_to_coach":
+                self._task_counter += 1
+            elif action == "log_feedback":
+                self._feedback_counter += 1
